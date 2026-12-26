@@ -253,8 +253,8 @@
       </div>
     </div>
     <div class="actions">
-      <span class="btn-auto" style="cursor:default;">☁ GitHub Actions · every 5m</span>
-      <button id="predictBtn" class="btn-primary">↻ Reload Snapshot</button>
+      <span class="btn-auto" id="liveBadge" style="cursor:default;">● LIVE 1m feed</span>
+      <button id="predictBtn" class="btn-primary">↻ Refresh Live</button>
     </div>
   </header>
 
@@ -606,32 +606,215 @@ function renderAnalysis(d, autoEnabled) {
   renderScorecard();
 }
 
-async function pollLatest() {
+const LIVE_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M.json';
+const HIST_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json';
+let baseData = null;
+let lastLiveIssue = '';
+let drawMap = new Map();
+
+function normDraw(x) {
+  const n = Number(x.number);
+  const c = String(x.color || '');
+  const ec = (c.includes('violet') && c.includes('red')) ? 'VR'
+    : (c.includes('violet') && c.includes('green')) ? 'VG'
+    : c.includes('green') ? 'G' : 'R';
+  return {
+    issue: String(x.issueNumber || x.issue_number || x.issue),
+    n,
+    bs: n >= 5 ? 'Big' : 'Small',
+    col: c.includes('green') ? 'Green' : 'Red',
+    ec,
+    raw_color: c,
+  };
+}
+
+function getSortedDraws() {
+  return [...drawMap.values()].sort((a, b) => (a.issue < b.issue ? -1 : a.issue > b.issue ? 1 : 0)).slice(-250);
+}
+
+function liveStreak(seq) {
+  if (!seq.length) return { value: '—', count: 0 };
+  let cnt = 1;
+  for (let i = seq.length - 2; i >= 0; i--) {
+    if (seq[i] === seq[seq.length - 1]) cnt++; else break;
+  }
+  return { value: seq[seq.length - 1], count: cnt };
+}
+
+function ktSuffixProb(seq, c0, maxK) {
+  for (let k = Math.min(maxK, seq.length - 2); k >= 1; k--) {
+    const pat = seq.slice(-k).join('|');
+    let n0 = 0, n1 = 0;
+    for (let i = 0; i <= seq.length - k - 1; i++) {
+      if (seq.slice(i, i + k).join('|') === pat) {
+        if (seq[i + k] === c0) n0++; else n1++;
+      }
+    }
+    if (n0 + n1 >= 2) return { p: (n0 + 0.5) / (n0 + n1 + 1), label: seq.slice(-k).map(x => x[0]).join('') + '→' + (n0 >= n1 ? c0[0] : (c0 === 'Big' ? 'S' : 'G')) + ` (${Math.max(n0,n1)}/${n0+n1})` };
+  }
+  return { p: 0.5, label: 'none' };
+}
+
+function livePickDigits(draws, bsPick, colPick) {
+  const nums = draws.map(d => d.n);
+  const sc = Array(10).fill(0);
+  if (nums.length >= 2) {
+    for (let i = 0; i < nums.length - 2; i++) {
+      if (nums[i] === nums[nums.length - 2] && nums[i + 1] === nums[nums.length - 1]) sc[nums[i + 2]] += 3;
+    }
+  }
+  nums.slice(-25).forEach(x => sc[x] += 0.4);
+  for (let d = 0; d < 10; d++) {
+    if ((d >= 5 ? 'Big' : 'Small') === bsPick) sc[d] += 0.8;
+    if ((d % 2 === 0 ? 'Red' : 'Green') === colPick) sc[d] += 0.8;
+  }
+  return [0,1,2,3,4,5,6,7,8,9].sort((a, b) => sc[b] - sc[a]).slice(0, 3);
+}
+
+function livePredictSimple(draws, prevModels) {
+  const bsSeq = draws.map(d => d.bs);
+  const colSeq = draws.map(d => d.col);
+
+  // Fast calibrated Beta-Binomial EMA (live stats preview)
+  const calcEma = (seq, c0, alpha, prior) => {
+    let num = prior * 0.5, den = prior;
+    seq.slice(-60).forEach(x => { num = (1 - alpha) * num + alpha * (x === c0 ? 1 : 0); den = (1 - alpha) * den + alpha; });
+    return num / den;
+  };
+  const bEma = 0.5 * calcEma(bsSeq, 'Big', 0.25, 3) + 0.5 * calcEma(bsSeq, 'Big', 0.05, 5);
+  const cEma = 0.5 * calcEma(colSeq, 'Red', 0.25, 3) + 0.5 * calcEma(colSeq, 'Red', 0.05, 5);
+  const bPick = bEma >= 0.5 ? 'Big' : 'Small';
+  const cPick = cEma >= 0.5 ? 'Red' : 'Green';
+
+  const bPat = ktSuffixProb(bsSeq, 'Big', 6);
+  const cPat = ktSuffixProb(colSeq, 'Red', 6);
+  const bpPick = bPat.p >= 0.5 ? 'Big' : 'Small';
+  const cpPick = cPat.p >= 0.5 ? 'Red' : 'Green';
+
+  const bAd = 0.55 * bEma + 0.45 * bPat.p;
+  const cAd = 0.55 * cEma + 0.45 * cPat.p;
+  const baPick = bAd >= 0.5 ? 'Big' : 'Small';
+  const caPick = cAd >= 0.5 ? 'Red' : 'Green';
+
+  const base = prevModels || { adaptive: {}, stats: {}, patterns: {} };
+  return {
+    adaptive: {
+      ...base.adaptive,
+      bs: baPick, bs_conf: Number(((baPick === 'Big' ? bAd : 1 - bAd) * 100).toFixed(1)),
+      col: caPick, col_conf: Number(((caPick === 'Red' ? cAd : 1 - cAd) * 100).toFixed(1)),
+      nums: livePickDigits(draws, baPick, caPick),
+      detail: `LIVE browser update · n=${draws.length} draws (archive syncs every 5m)`,
+    },
+    stats: {
+      ...base.stats,
+      bs: bPick, bs_conf: Number(((bPick === 'Big' ? bEma : 1 - bEma) * 100).toFixed(1)),
+      col: cPick, col_conf: Number(((cPick === 'Red' ? cEma : 1 - cEma) * 100).toFixed(1)),
+      nums: livePickDigits(draws, bPick, cPick),
+      detail: `LIVE Beta-EMA preview · n=${draws.length} draws`,
+    },
+    patterns: {
+      ...base.patterns,
+      bs: bpPick, bs_conf: Number(((bpPick === 'Big' ? bPat.p : 1 - bPat.p) * 100).toFixed(1)),
+      col: cpPick, col_conf: Number(((cpPick === 'Red' ? cPat.p : 1 - cPat.p) * 100).toFixed(1)),
+      nums: livePickDigits(draws, bpPick, cpPick),
+      detail: `BS:${bPat.label} · Col:${cPat.label}`,
+    },
+  };
+}
+
+async function pollArchive() {
   try {
     const res = await fetch('./data.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!res.ok) throw new Error('Snapshot not generated yet (HTTP ' + res.status + ')');
+    if (!res.ok) return;
     const data = await res.json();
+    baseData = data;
+    (data.recent_draws || []).forEach(r => drawMap.set(r.issue, r));
+    if (!lastLiveIssue) {
+      lastRenderedAt = '';
+      renderAnalysis(data, true);
+    }
+  } catch (e) { /* archive optional if live works */ }
+}
+
+async function pollLive() {
+  try {
+    const ts = Date.now();
+    const [liveRes, histRes] = await Promise.all([
+      fetch(LIVE_URL + '?t=' + ts, { cache: 'no-store' }),
+      fetch(HIST_URL + '?t=' + ts, { cache: 'no-store' }),
+    ]);
+    const live = await liveRes.json();
+    const hist = await histRes.json();
+    const list = ((hist.data && hist.data.list) || hist.list || []).map(normDraw);
+    list.forEach(d => drawMap.set(d.issue, d));
+
+    const draws = getSortedDraws();
+    if (!draws.length) return;
+    const cur = live.current || (live.data && live.data.current) || {};
+    const curIssue = String(cur.issueNumber || '');
+    const latest = draws[draws.length - 1];
+
+    openEndMs = cur.endTime || 0;
+    tickCountdown();
+    $('openIssue').textContent = curIssue || '—';
+    $('liveBadge').textContent = '● LIVE · ' + new Date().toLocaleTimeString();
     showErr('');
-    lastRenderedAt = '';
-    renderAnalysis(data, true);
+
+    const newestChanged = latest.issue !== lastLiveIssue;
+    if (newestChanged) {
+      lastLiveIssue = latest.issue;
+      const merged = baseData ? { ...baseData } : {
+        window_size: draws.length,
+        window_from: draws[0].issue,
+        window_to: latest.issue,
+        window_summary: { big: 0, small: 0, red: 0, green: 0, violet: 0 },
+        strategies: [],
+        settled_history: [],
+        models: { adaptive: {}, stats: {}, patterns: {} },
+      };
+      const wBig = draws.filter(d => d.bs === 'Big').length;
+      const wRed = draws.filter(d => d.col === 'Red').length;
+      const wVio = draws.filter(d => d.n === 0 || d.n === 5).length;
+
+      merged.generated_at = 'LIVE ' + new Date().toLocaleTimeString();
+      merged.open_issue = curIssue;
+      merged.open_end_ms = cur.endTime || 0;
+      merged.latest_settled = latest;
+      merged.window_size = draws.length;
+      merged.window_from = draws[0].issue;
+      merged.window_to = latest.issue;
+      merged.window_summary = { big: wBig, small: draws.length - wBig, red: wRed, green: draws.length - wRed, violet: wVio };
+      merged.streaks = { bs: liveStreak(draws.map(d => d.bs)), col: liveStreak(draws.map(d => d.col)) };
+      merged.recent_draws = [...draws.slice(-30)].reverse();
+      // Keep exact Python-computed stats/scorecard from archive, update live calls instantly!
+      merged.models = livePredictSimple(draws, (baseData && baseData.models) || null);
+      merged.newly_settled = [];
+
+      lastRenderedAt = '';
+      renderAnalysis(merged, true);
+    }
   } catch (e) {
-    showErr('Waiting for first GitHub Actions snapshot: ' + e.message);
+    $('liveBadge').textContent = '⚠ Reconnecting…';
+    if (!baseData) showErr('Live feed temporarily unreachable: ' + e.message);
   }
 }
 
 async function manualRefresh() {
   const btn = $('predictBtn');
   btn.disabled = true;
-  btn.textContent = '⏳ Reloading…';
-  await pollLatest();
+  btn.textContent = '⏳ Syncing…';
+  lastLiveIssue = '';
+  await pollArchive();
+  await pollLive();
   btn.disabled = false;
-  btn.textContent = '↻ Reload Snapshot';
+  btn.textContent = '↻ Refresh Live';
 }
 
 $('predictBtn').onclick = manualRefresh;
 setInterval(tickCountdown, 1000);
-setInterval(pollLatest, 60000);
-pollLatest();
+setInterval(pollLive, 5000);
+setInterval(pollArchive, 60000);
+pollArchive().then(pollLive);
 </script>
 </body>
 </html>
