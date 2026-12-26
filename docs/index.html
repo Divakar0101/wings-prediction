@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinGo 1M Multi-Model Adaptive Analyzer</title>
+<style>
+  :root {
+    --bg: #0b0e17;
+    --panel: #131826;
+    --panel-2: #1a2134;
+    --border: #27314a;
+    --text: #eef2ff;
+    --muted: #93a1be;
+    --accent: #f97316;
+    --accent-2: #fb923c;
+    --green: #22c55e;
+    --red: #ef4444;
+    --violet: #a855f7;
+    --big: #f59e0b;
+    --small: #38bdf8;
+    --hit-bg: rgba(34, 197, 94, 0.14);
+    --miss-bg: rgba(239, 68, 68, 0.14);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top right, #1f172a 0%, var(--bg) 52%);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 48px; }
+
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; margin-bottom: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .pulse {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  .pulse.paused { background: var(--big); box-shadow: 0 0 8px var(--big); }
+  h1 { margin: 0; font-size: 20px; letter-spacing: -0.2px; }
+  .sub { font-size: 12px; color: var(--muted); }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  button {
+    font: inherit; font-weight: 600; border: 0; border-radius: 10px;
+    cursor: pointer; transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
+  }
+  button:active { transform: scale(0.98); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--accent), #ea580c);
+    color: #fff; padding: 10px 16px; font-size: 13px;
+    box-shadow: 0 6px 20px rgba(249, 115, 22, 0.28);
+  }
+  .btn-primary:hover:not(:disabled) { background: linear-gradient(135deg, var(--accent-2), var(--accent)); }
+  .btn-auto {
+    background: rgba(34, 197, 94, 0.16); color: #86efac;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    padding: 10px 14px; font-size: 13px;
+  }
+  .btn-auto.paused {
+    background: rgba(245, 158, 11, 0.16); color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.45);
+  }
+  .btn-ghost {
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+    padding: 10px 13px; font-size: 13px;
+  }
+  .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: #3a486b; }
+
+  .err {
+    display: none; margin-bottom: 14px; padding: 11px 14px; border-radius: 10px;
+    background: var(--miss-bg); border: 1px solid rgba(239, 68, 68, 0.4); color: #fecaca;
+    font-size: 13px;
+  }
+  .notice {
+    display: none; margin-bottom: 14px; padding: 11px 14px; border-radius: 10px;
+    background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #bae6fd; font-size: 13px;
+  }
+
+  .card {
+    background: rgba(19, 24, 38, 0.92);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+  }
+  .card-title {
+    margin: 0 0 12px; font-size: 12px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.7px; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+
+  .top-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .period-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .period-id { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .countdown {
+    display: inline-flex; align-items: center;
+    font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; color: var(--accent-2);
+    background: var(--panel-2); padding: 3px 12px; border-radius: 10px; border: 1px solid var(--border);
+  }
+  .meta-line { font-size: 12px; color: var(--muted); }
+  .meta-line strong { color: var(--text); }
+
+  /* 3-Model Comparison Grid */
+  .models-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 14px;
+  }
+  @media (max-width: 900px) { .models-grid { grid-template-columns: 1fr; } }
+
+  .model-card {
+    background: rgba(19, 24, 38, 0.94);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+    position: relative;
+  }
+  .model-card.leader {
+    border-color: rgba(34, 197, 94, 0.55);
+    box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.25), 0 8px 26px rgba(34, 197, 94, 0.08);
+  }
+  .model-head {
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+  }
+  .model-title { font-size: 15px; font-weight: 800; margin: 0; }
+  .model-sub { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+  .leader-badge {
+    font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px;
+    padding: 3px 8px; border-radius: 99px; background: var(--hit-bg); color: #86efac;
+    border: 1px solid rgba(34, 197, 94, 0.4); white-space: nowrap;
+  }
+  .model-call { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px;
+    border-radius: 10px; font-weight: 800; font-size: 15px;
+  }
+  .pill small { font-size: 11px; font-weight: 600; opacity: 0.85; }
+  .p-big { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+  .p-small { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
+  .p-red { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
+  .p-green { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.45); }
+
+  .ball {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; border-radius: 50%;
+    font-weight: 800; font-size: 14px; color: #fff; flex: none;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+  .ball.md { width: 32px; height: 32px; font-size: 14px; }
+  .b-green { background: linear-gradient(135deg, #16a34a, #22c55e); }
+  .b-red { background: linear-gradient(135deg, #dc2626, #ef4444); }
+  .b-vr { background: linear-gradient(135deg, #ef4444 0 50%, #a855f7 50% 100%); }
+  .b-vg { background: linear-gradient(135deg, #22c55e 0 50%, #a855f7 50% 100%); }
+
+  .mini-stats { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .mstat-row { display: flex; flex-direction: column; gap: 3px; }
+  .mstat-top { display: flex; justify-content: space-between; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .mstat-top .lbl { color: var(--muted); font-weight: 600; }
+  .mstat-top .hit { color: #86efac; font-weight: 700; }
+  .mstat-top .miss { color: #fca5a5; font-weight: 600; }
+  .bar {
+    height: 6px; width: 100%; background: rgba(239, 68, 68, 0.30); border-radius: 99px; overflow: hidden;
+  }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, #16a34a, #4ade80); border-radius: 99px; transition: width 0.3s ease; }
+  .stat-ev {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 1px;
+  }
+  .sig-pill {
+    font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+    white-space: nowrap;
+  }
+  .sig-up { background: var(--hit-bg); color: #86efac; }
+  .sig-down { background: var(--miss-bg); color: #fca5a5; }
+  .sig-noise { background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+  .sig-small { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; }
+  .brier-line {
+    font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+    display: flex; justify-content: space-between; padding-top: 4px;
+    border-top: 1px dashed var(--border);
+  }
+  .model-detail {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; color: var(--muted); background: var(--panel-2);
+    padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border);
+    word-break: break-word;
+  }
+
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab {
+    padding: 5px 11px; font-size: 12px; border-radius: 8px;
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+  }
+  .tab.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    padding: 9px 8px; border-bottom: 1px solid var(--border); text-align: left;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
+  tr:last-child td { border-bottom: 0; }
+  .strat-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #cbd5e1; }
+  .wbar {
+    display: inline-block; width: 52px; height: 6px; background: #26314a;
+    border-radius: 99px; overflow: hidden; vertical-align: middle; margin-right: 6px;
+  }
+  .wbar > i { display: block; height: 100%; background: var(--accent); transition: width 0.3s ease; }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700;
+  }
+  .b-hit { background: var(--hit-bg); color: #86efac; }
+  .b-miss { background: var(--miss-bg); color: #fca5a5; }
+  .b-big { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+  .b-small { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+  .b-r { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+  .b-g { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+
+  .strip { display: flex; flex-wrap: wrap; gap: 8px; }
+  .draw-chip {
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px 8px; min-width: 48px;
+  }
+  .draw-chip .iss { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .draw-chip .sz { font-size: 10px; font-weight: 700; }
+
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .footnote {
+    margin-top: 10px; font-size: 12px; color: var(--muted); text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="pulse" id="pulseDot"></span>
+      <div>
+        <h1>WinGo 1M Multi-Model Analyzer</h1>
+        <div class="sub" id="statusLine">Connecting to live auto-poller…</div>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="btn-auto" style="cursor:default;">☁ GitHub Actions · every 5m</span>
+      <button id="predictBtn" class="btn-primary">↻ Reload Snapshot</button>
+    </div>
+  </header>
+
+  <div id="errBox" class="err"></div>
+  <div id="noticeBox" class="notice"></div>
+
+  <!-- Live Period Bar -->
+  <section class="card">
+    <div class="top-bar">
+      <div>
+        <div class="period-row">
+          <span class="meta-line">OPEN PERIOD</span>
+          <span class="period-id" id="openIssue">—</span>
+          <span class="countdown" id="countdown">--:--</span>
+        </div>
+        <div class="meta-line" id="latestLine" style="margin-top:6px;">Latest settled: <strong>—</strong></div>
+      </div>
+      <div style="text-align:right;">
+        <div class="meta-line" id="windowInfo">100-draw rolling window</div>
+        <div class="meta-line" id="streakLine" style="margin-top:4px;">Active streaks: <strong>—</strong></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 Side-by-Side Model Cards -->
+  <section class="models-grid" id="modelsGrid">
+    <div class="model-card"><span class="empty">Loading Adaptive Ensemble…</span></div>
+    <div class="model-card"><span class="empty">Loading Probability &amp; Statistics…</span></div>
+    <div class="model-card"><span class="empty">Loading Patterns &amp; Trends…</span></div>
+  </section>
+
+  <!-- Adaptive Strategy Breakdown -->
+  <section class="card">
+    <div class="card-title">
+      <span>Adaptive Ensemble — Sub-Strategy Weights &amp; Votes</span>
+      <span>Auto-adjusted by history + live hit/miss feedback</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Strategy</th>
+            <th>Size Vote</th>
+            <th>Weight</th>
+            <th>Hist H/M</th>
+            <th>Live Hit</th>
+            <th>Color Vote</th>
+            <th>Weight</th>
+            <th>Hist H/M</th>
+            <th>Live Hit</th>
+          </tr>
+        </thead>
+        <tbody id="strategyRows">
+          <tr><td colspan="9" class="empty">Waiting for live data…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Recent Draws -->
+  <section class="card">
+    <div class="card-title">
+      <span>Recent 30 Draws (newest on left)</span>
+      <span id="windowSplit">—</span>
+    </div>
+    <div class="strip" id="recentStrip">
+      <span class="empty">No live draws loaded yet.</span>
+    </div>
+  </section>
+
+  <!-- Scorecard History (one row per period, column per model) -->
+  <section class="card">
+    <div class="card-title">
+      <span>Prediction Scorecard (Hit / Miss Log)</span>
+      <span>One row per period · side-by-side model columns</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Period</th>
+            <th>Actual</th>
+            <th>Adaptive Ensemble</th>
+            <th>Probability &amp; Statistics</th>
+            <th>Patterns &amp; Trends</th>
+          </tr>
+        </thead>
+        <tbody id="scoreRows">
+          <tr><td colspan="5" class="empty">No settled predictions yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <p class="footnote">
+    All 3 models run continuously and adapt independently using recent history + their own live hit/miss feedback. WinGo draws are independent — compare real hit/miss rates over time before drawing any conclusion.
+  </p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const MODEL_ORDER = ['adaptive', 'stats', 'patterns'];
+const MODEL_NAMES = {
+  adaptive: 'Adaptive Ensemble',
+  stats: 'Probability & Statistics',
+  patterns: 'Patterns & Trends',
+};
+const MODEL_DESCS = {
+  adaptive: 'v3 AdaHedge · Meta-α · Exp4 regimes · Temp cal · 9 experts',
+  stats: 'v2 BMA horizons · Kalman log-odds · Ljung-Box Q6 · G-test',
+  patterns: 'Longest suffix (len 6), run-rhythm, alternation & trend',
+};
+
+let openEndMs = 0;
+let lastRenderedAt = '';
+let latestSettledHistory = [];
+
+function ballClass(n) {
+  if (n === 0) return 'b-vr';
+  if (n === 5) return 'b-vg';
+  return n % 2 === 0 ? 'b-red' : 'b-green';
+}
+
+function showErr(msg) {
+  const el = $('errBox');
+  if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.textContent = msg; el.style.display = 'block';
+}
+
+function showNotice(msg) {
+  const el = $('noticeBox');
+  if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.textContent = msg; el.style.display = 'block';
+}
+
+function tickCountdown() {
+  if (!openEndMs) { $('countdown').textContent = '--:--'; return; }
+  const left = Math.max(0, Math.floor((openEndMs - Date.now()) / 1000));
+  const m = String(Math.floor(left / 60)).padStart(2, '0');
+  const s = String(left % 60).padStart(2, '0');
+  $('countdown').textContent = `${m}:${s}`;
+}
+
+function setAutoUi(enabled, polling) { return;
+  const tb = $('toggleBtn');
+  const dot = $('pulseDot');
+  tb.textContent = enabled ? (polling ? '● Auto: SYNCING…' : '● Auto: ON') : '⏸ Auto: PAUSED';
+  tb.classList.toggle('paused', !enabled);
+  dot.classList.toggle('paused', !enabled);
+}
+
+function sigBadge(ev) {
+  if (!ev || ev.sig === 'none') return '';
+  if (ev.sig === 'up') return '<span class="sig-pill sig-up">Significant ↑</span>';
+  if (ev.sig === 'down') return '<span class="sig-pill sig-down">Below chance ↓</span>';
+  if (ev.sig === 'small') return '<span class="sig-pill sig-small">Small sample</span>';
+  return '<span class="sig-pill sig-noise">Within noise</span>';
+}
+
+function statRowHtml(lbl, hitRate, missRate, hits, misses, extra, ev) {
+  const width = hitRate === null ? 0 : hitRate;
+  const hitTxt = hitRate === null ? '—' : `Hit ${hitRate}%`;
+  const missTxt = missRate === null ? 'Miss —' : `Miss ${missRate}%`;
+  const evHtml = ev && hitRate !== null
+    ? `<div class="stat-ev"><span>z=${ev.z >= 0 ? '+' : ''}${ev.z.toFixed(2)} · p=${ev.p.toFixed(3)} · 95%CI [${ev.ci_low}–${ev.ci_high}%]</span>${sigBadge(ev)}</div>`
+    : '';
+  return `
+    <div class="mstat-row">
+      <div class="mstat-top">
+        <span class="lbl">${lbl}${extra ? ` <span style="opacity:.7">(${extra})</span>` : ''}</span>
+        <span><span class="hit">${hitTxt}</span> · <span class="miss">${missTxt}</span> <span style="color:var(--muted)">(${hits}H/${misses}M)</span></span>
+      </div>
+      <div class="bar"><i style="width:${width}%"></i></div>
+      ${evHtml}
+    </div>
+  `;
+}
+
+function renderModelCards(models) {
+  // Determine leader by average of Size & Color live hit rates (requires >= 3 settled)
+  let leaderKey = null;
+  let bestAvg = -1;
+  MODEL_ORDER.forEach(mk => {
+    const st = models[mk]?.stats;
+    if (st && st.total >= 3) {
+      const avg = (st.bs_hit_rate + st.col_hit_rate) / 2;
+      if (avg > bestAvg) { bestAvg = avg; leaderKey = mk; }
+    }
+  });
+
+  $('modelsGrid').innerHTML = MODEL_ORDER.map(mk => {
+    const m = models[mk];
+    const st = m.stats || { total: 0 };
+    const isLeader = mk === leaderKey;
+    const has = st.total > 0;
+    const numsHtml = (m.nums || []).map(n => `<span class="ball md ${ballClass(n)}">${n}</span>`).join('');
+    return `
+      <div class="model-card ${isLeader ? 'leader' : ''}">
+        <div class="model-head">
+          <div>
+            <h3 class="model-title">${MODEL_NAMES[mk]}</h3>
+            <div class="model-sub">${MODEL_DESCS[mk]}</div>
+          </div>
+          ${isLeader ? '<span class="leader-badge">Top Hit Rate</span>' : ''}
+        </div>
+        <div class="model-call">
+          <span class="pill ${m.bs === 'Big' ? 'p-big' : 'p-small'}">${m.bs} <small>${m.bs_conf}%</small></span>
+          <span class="pill ${m.col === 'Red' ? 'p-red' : 'p-green'}">${m.col} <small>${m.col_conf}%</small></span>
+          ${numsHtml}
+        </div>
+        <div class="mini-stats">
+          <div class="mstat-top" style="margin-bottom:2px;">
+            <span class="lbl">LIVE ACCURACY</span>
+            <span style="color:var(--muted);">${st.total} settled</span>
+          </div>
+          ${statRowHtml('Size', has ? st.bs_hit_rate : null, has ? st.bs_miss_rate : null, st.bs_hits || 0, st.bs_misses || 0, has ? `L${st.recent_window}: ${st.recent_bs_rate}%` : '', st.bs_eval)}
+          ${statRowHtml('Color', has ? st.col_hit_rate : null, has ? st.col_miss_rate : null, st.col_hits || 0, st.col_misses || 0, has ? `L${st.recent_window}: ${st.recent_col_rate}%` : '', st.col_eval)}
+          ${statRowHtml('Top 3', has ? st.num_hit_rate : null, has ? st.num_miss_rate : null, st.num_hits || 0, st.num_misses || 0, '', st.num_eval)}
+          ${(st.bs_brier !== null && st.bs_brier !== undefined) ? `<div class="brier-line"><span>Calibration (Brier, lower=better · rand 0.250)</span><span>S:${st.bs_brier.toFixed(3)} · C:${(st.col_brier ?? 0).toFixed(3)}</span></div>` : ''}
+        </div>
+        <div class="model-detail">${m.detail || ''}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function modelCellHtml(mr) {
+  if (!mr) return '<span style="color:var(--muted);font-size:12px;">—</span>';
+  const szCls = mr.pred_bs === 'Big' ? 'b-big' : 'b-small';
+  const coCls = mr.pred_col === 'Red' ? 'b-r' : 'b-g';
+  return `
+    <div style="display:flex;flex-direction:column;gap:4px;">
+      <div style="display:flex;align-items:center;gap:4px;flex-wrap:nowrap;">
+        <span class="badge ${szCls}">${mr.pred_bs}</span>
+        <span class="badge ${coCls}">${mr.pred_col}</span>
+        <span style="color:var(--muted);font-size:11px;">[${mr.pred_nums.join(',')}]</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:4px;flex-wrap:nowrap;">
+        <span class="badge ${mr.bs_hit ? 'b-hit' : 'b-miss'}">S:${mr.bs_hit ? 'HIT' : 'MISS'}</span>
+        <span class="badge ${mr.col_hit ? 'b-hit' : 'b-miss'}">C:${mr.col_hit ? 'HIT' : 'MISS'}</span>
+        <span class="badge ${mr.num_hit ? 'b-hit' : 'b-miss'}">#:${mr.num_hit ? 'HIT' : 'MISS'}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderScorecard() {
+  const list = latestSettledHistory || [];
+  if (!list.length) {
+    $('scoreRows').innerHTML = '<tr><td colspan="5" class="empty">No settled predictions yet.</td></tr>';
+    return;
+  }
+  $('scoreRows').innerHTML = list.slice(0, 50).map(rec => {
+    const models = rec.models || {};
+    const ad = models.adaptive || {
+      pred_bs: rec.pred_bs,
+      pred_col: rec.pred_col,
+      pred_nums: rec.pred_nums,
+      bs_hit: rec.bs_hit,
+      col_hit: rec.col_hit,
+      num_hit: rec.num_hit,
+    };
+    const st = models.stats || null;
+    const pt = models.patterns || null;
+    return `
+      <tr>
+        <td style="vertical-align:middle;font-weight:600;">${rec.issue}</td>
+        <td style="vertical-align:middle;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="ball ${ballClass(rec.actual_num)}" style="width:24px;height:24px;font-size:12px;">${rec.actual_num}</span>
+            <span class="badge ${rec.actual_bs === 'Big' ? 'b-big' : 'b-small'}">${rec.actual_bs}</span>
+            <span class="badge ${rec.actual_col === 'Red' ? 'b-r' : 'b-g'}">${rec.actual_col}</span>
+          </div>
+        </td>
+        <td>${modelCellHtml(ad)}</td>
+        <td>${modelCellHtml(st)}</td>
+        <td>${modelCellHtml(pt)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderAnalysis(d, autoEnabled) {
+  if (d.generated_at === lastRenderedAt) return;
+  lastRenderedAt = d.generated_at;
+
+  openEndMs = d.open_end_ms || 0;
+  tickCountdown();
+
+  $('statusLine').textContent = `${autoEnabled ? 'Auto-updating' : 'Paused'} · Last update ${d.generated_at}`;
+  const dbPart = d.db_draws ? ` · SQLite: ${d.db_draws} draws` : '';
+  $('windowInfo').textContent = `${d.window_size} draws (${d.window_from.slice(-4)} → ${d.window_to.slice(-4)})${dbPart}`;
+  $('openIssue').textContent = d.open_issue;
+
+  const lat = d.latest_settled;
+  $('latestLine').innerHTML =
+    `Latest settled: <strong>${lat.issue}</strong> → <span class="ball ${ballClass(lat.n)}" style="width:22px;height:22px;font-size:12px;vertical-align:middle;">${lat.n}</span> ` +
+    `<strong>${lat.bs}</strong> · <strong>${lat.col}</strong> (${lat.ec})`;
+  $('streakLine').innerHTML =
+    `Active streaks: <strong>${d.streaks.bs.value} × ${d.streaks.bs.count}</strong> (Size) · ` +
+    `<strong>${d.streaks.col.value} × ${d.streaks.col.count}</strong> (Color)`;
+
+  renderModelCards(d.models);
+
+  if (d.newly_settled && d.newly_settled.length) {
+    const rec = d.newly_settled[0];
+    const parts = MODEL_ORDER.map(mk => {
+      const m = (rec.models || {})[mk];
+      if (!m) return null;
+      return `${mk}: ${m.bs_hit ? 'H' : 'M'}/${m.col_hit ? 'H' : 'M'}`;
+    }).filter(Boolean).join(' · ');
+    showNotice(`Settled ${rec.issue} (actual: ${rec.actual_num} ${rec.actual_bs} ${rec.actual_col}) — ${parts}`);
+  }
+
+  const ws = d.window_summary;
+  $('windowSplit').textContent = `Big ${ws.big} / Small ${ws.small} · Red ${ws.red} / Green ${ws.green} · Violet ${ws.violet}`;
+
+  $('strategyRows').innerHTML = d.strategies.map(s => {
+    const bRate = s.bs_hit_rate === null ? 'n/a' : `${s.bs_hit_rate}% / ${s.bs_miss_rate}%`;
+    const cRate = s.col_hit_rate === null ? 'n/a' : `${s.col_hit_rate}% / ${s.col_miss_rate}%`;
+    const bLive = s.bs_live_total ? `${s.bs_live_hits}/${s.bs_live_total}` : '—';
+    const cLive = s.col_live_total ? `${s.col_live_hits}/${s.col_live_total}` : '—';
+    const bv = s.bs_vote ? `<span class="badge ${s.bs_vote === 'Big' ? 'b-big' : 'b-small'}">${s.bs_vote}</span>` : '—';
+    const cv = s.col_vote ? `<span class="badge ${s.col_vote === 'Red' ? 'b-r' : 'b-g'}">${s.col_vote}</span>` : '—';
+    return `
+      <tr>
+        <td class="strat-name">${s.name}</td>
+        <td>${bv}</td>
+        <td><span class="wbar"><i style="width:${Math.min(100, s.bs_weight * 2)}%"></i></span>${s.bs_weight}%</td>
+        <td>${bRate}</td>
+        <td>${bLive}</td>
+        <td>${cv}</td>
+        <td><span class="wbar"><i style="width:${Math.min(100, s.col_weight * 2)}%"></i></span>${s.col_weight}%</td>
+        <td>${cRate}</td>
+        <td>${cLive}</td>
+      </tr>
+    `;
+  }).join('');
+
+  $('recentStrip').innerHTML = d.recent_draws.map(r => `
+    <div class="draw-chip">
+      <span class="iss">${r.issue.slice(-4)}</span>
+      <span class="ball ${ballClass(r.n)}">${r.n}</span>
+      <span class="sz" style="color:${r.bs === 'Big' ? 'var(--big)' : 'var(--small)'}">${r.bs[0]}</span>
+    </div>
+  `).join('');
+
+  latestSettledHistory = d.settled_history || [];
+  renderScorecard();
+}
+
+async function pollLatest() {
+  try {
+    const res = await fetch('./data.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('Snapshot not generated yet (HTTP ' + res.status + ')');
+    const data = await res.json();
+    showErr('');
+    lastRenderedAt = '';
+    renderAnalysis(data, true);
+  } catch (e) {
+    showErr('Waiting for first GitHub Actions snapshot: ' + e.message);
+  }
+}
+
+async function manualRefresh() {
+  const btn = $('predictBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Reloading…';
+  await pollLatest();
+  btn.disabled = false;
+  btn.textContent = '↻ Reload Snapshot';
+}
+
+$('predictBtn').onclick = manualRefresh;
+setInterval(tickCountdown, 1000);
+setInterval(pollLatest, 60000);
+pollLatest();
+</script>
+</body>
+</html>

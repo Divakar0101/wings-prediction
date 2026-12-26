@@ -1,0 +1,20 @@
+[Unit]
+Description=WinGo 1M Adaptive Analyzer (24/7 polling + web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/wingo-adaptive
+Environment=HOST=0.0.0.0
+Environment=PORT=8080
+# Set both below to password-protect the web UI & /api/reset:
+# Environment=APP_USER=admin
+# Environment=APP_PASS=CHANGE_ME_STRONG_PASSWORD
+ExecStart=/usr/bin/python3 /home/ubuntu/wingo-adaptive/server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
