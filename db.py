@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """SQLite persistence layer for WinGo 1M Adaptive Analyzer (WAL mode, zero deps)."""
 
+import csv
+import datetime
 import json
 import os
 import sqlite3
@@ -91,6 +93,55 @@ def init_db():
                     hit INTEGER,
                     settled_at TEXT NOT NULL,
                     PRIMARY KEY (issue, model, strategy, target)
+                );
+                CREATE TABLE IF NOT EXISTS settled_archive (
+                    archived_at TEXT NOT NULL,
+                    issue TEXT NOT NULL,
+                    pred_bs TEXT NOT NULL,
+                    actual_bs TEXT NOT NULL,
+                    bs_hit INTEGER NOT NULL,
+                    pred_col TEXT NOT NULL,
+                    actual_col TEXT NOT NULL,
+                    col_hit INTEGER NOT NULL,
+                    pred_nums_json TEXT NOT NULL,
+                    actual_num INTEGER NOT NULL,
+                    num_hit INTEGER NOT NULL,
+                    bs_votes_json TEXT NOT NULL DEFAULT '{}',
+                    col_votes_json TEXT NOT NULL DEFAULT '{}',
+                    models_json TEXT NOT NULL DEFAULT '{}',
+                    settled_at TEXT NOT NULL,
+                    PRIMARY KEY (archived_at, issue)
+                );
+                CREATE TABLE IF NOT EXISTS model_results_archive (
+                    archived_at TEXT NOT NULL,
+                    issue TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    pred_bs TEXT NOT NULL,
+                    actual_bs TEXT NOT NULL,
+                    bs_hit INTEGER NOT NULL,
+                    bs_conf REAL,
+                    pred_col TEXT NOT NULL,
+                    actual_col TEXT NOT NULL,
+                    col_hit INTEGER NOT NULL,
+                    col_conf REAL,
+                    pred_nums_json TEXT NOT NULL,
+                    actual_num INTEGER NOT NULL,
+                    num_hit INTEGER NOT NULL,
+                    settled_at TEXT NOT NULL,
+                    PRIMARY KEY (archived_at, issue, model)
+                );
+                CREATE TABLE IF NOT EXISTS strategy_results_archive (
+                    archived_at TEXT NOT NULL,
+                    issue TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    vote TEXT,
+                    prob REAL,
+                    actual TEXT NOT NULL,
+                    hit INTEGER,
+                    settled_at TEXT NOT NULL,
+                    PRIMARY KEY (archived_at, issue, model, strategy, target)
                 );
                 """
             )
@@ -267,6 +318,102 @@ def count_draws():
         conn.close()
 
 
+def count_settled():
+    init_db()
+    conn = _connect()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM settled").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def count_archived():
+    init_db()
+    conn = _connect()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM settled_archive").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def get_all_draws():
+    """Return every archived draw ordered chronologically (oldest -> newest)."""
+    init_db()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT issue, number, bs, col, ec, raw_color FROM draws ORDER BY issue ASC"
+        ).fetchall()
+        return [
+            {
+                "issue": r["issue"],
+                "n": int(r["number"]),
+                "bs": r["bs"],
+                "col": r["col"],
+                "ec": r["ec"],
+                "raw_color": r["raw_color"],
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def export_draws_csv(path):
+    """Atomically export every draw in SQLite to CSV (oldest -> newest)."""
+    init_db()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT issue, number, bs, col, ec, raw_color, first_seen_at "
+            "FROM draws ORDER BY issue ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["issue", "number", "bs", "col", "ec", "raw_color", "first_seen_at"])
+        for r in rows:
+            w.writerow([
+                r["issue"], r["number"], r["bs"], r["col"],
+                r["ec"], r["raw_color"], r["first_seen_at"],
+            ])
+    os.replace(tmp, path)
+    return len(rows)
+
+
+def export_history_csv(path):
+    """Atomically export every settled model prediction in SQLite to CSV."""
+    init_db()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT issue, model, pred_bs, actual_bs, bs_hit, "
+            "pred_col, actual_col, col_hit, pred_nums_json, actual_num, num_hit "
+            "FROM model_results ORDER BY issue ASC, model ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "issue", "model", "pred_bs", "actual_bs", "bs_hit",
+            "pred_col", "actual_col", "col_hit",
+            "pred_nums", "actual_num", "num_hit",
+        ])
+        for r in rows:
+            nums = json.loads(r["pred_nums_json"])
+            w.writerow([
+                r["issue"], r["model"], r["pred_bs"], r["actual_bs"], r["bs_hit"],
+                r["pred_col"], r["actual_col"], r["col_hit"],
+                "-".join(map(str, nums)), r["actual_num"], r["num_hit"],
+            ])
+    os.replace(tmp, path)
+    return len(rows)
+
+
 def get_recent_draws(limit=100):
     init_db()
     conn = _connect()
@@ -390,15 +537,59 @@ def load_all_settled():
         conn.close()
 
 
-def reset_predictions():
-    """Clear pending + settled predictions while keeping archived draws intact."""
+def reset_predictions(archived_at=None):
+    """Archive active predictions before clearing them; archived draws stay intact."""
     init_db()
+    ts = archived_at or datetime.datetime.now(datetime.timezone.utc).isoformat()
     conn = _connect()
     try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO settled_archive (
+                archived_at, issue, pred_bs, actual_bs, bs_hit,
+                pred_col, actual_col, col_hit,
+                pred_nums_json, actual_num, num_hit,
+                bs_votes_json, col_votes_json, models_json, settled_at
+            )
+            SELECT ?, issue, pred_bs, actual_bs, bs_hit,
+                   pred_col, actual_col, col_hit,
+                   pred_nums_json, actual_num, num_hit,
+                   bs_votes_json, col_votes_json, models_json, settled_at
+            FROM settled
+            """,
+            (ts,),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO model_results_archive (
+                archived_at, issue, model, pred_bs, actual_bs, bs_hit, bs_conf,
+                pred_col, actual_col, col_hit, col_conf,
+                pred_nums_json, actual_num, num_hit, settled_at
+            )
+            SELECT ?, issue, model, pred_bs, actual_bs, bs_hit, bs_conf,
+                   pred_col, actual_col, col_hit, col_conf,
+                   pred_nums_json, actual_num, num_hit, settled_at
+            FROM model_results
+            """,
+            (ts,),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO strategy_results_archive (
+                archived_at, issue, model, strategy, target,
+                vote, prob, actual, hit, settled_at
+            )
+            SELECT ?, issue, model, strategy, target,
+                   vote, prob, actual, hit, settled_at
+            FROM strategy_results
+            """,
+            (ts,),
+        )
         conn.execute("DELETE FROM pending")
         conn.execute("DELETE FROM settled")
         conn.execute("DELETE FROM model_results")
         conn.execute("DELETE FROM strategy_results")
         conn.commit()
+        return ts
     finally:
         conn.close()

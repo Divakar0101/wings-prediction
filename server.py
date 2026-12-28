@@ -112,6 +112,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_csv(self, path, download_name):
+        with open(path, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_html(self, path):
         with open(path, "rb") as f:
             body = f.read()
@@ -163,6 +174,26 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/state":
             try:
                 self._send_json(200, analyze.get_cached_state())
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+        if route == "/api/history":
+            try:
+                self._send_json(200, analyze.get_full_history())
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+        if route == "/api/history.csv":
+            try:
+                analyze.sync_csv_exports(force=True)
+                self._send_csv(analyze.LOG_PATH, "history.csv")
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+        if route == "/api/draws.csv":
+            try:
+                analyze.sync_csv_exports(force=True)
+                self._send_csv(analyze.DRAWS_CSV_PATH, "draws.csv")
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
             return

@@ -329,7 +329,9 @@
   <section class="card">
     <div class="card-title">
       <span>Prediction Scorecard (Hit / Miss Log)</span>
-      <span>One row per period · side-by-side model columns</span>
+      <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button id="scoreToggleBtn" class="tab" type="button">Show all</button>
+      </span>
     </div>
     <div class="table-wrap">
       <table>
@@ -363,14 +365,15 @@ const MODEL_NAMES = {
   patterns: 'Patterns & Trends',
 };
 const MODEL_DESCS = {
-  adaptive: 'v3 AdaHedge · Meta-α · Exp4 regimes · Temp cal · 9 experts',
+  adaptive: 'v4 Fast-AdaHedge · recency decay · CUSUM · 4-speed meta',
   stats: 'v2 BMA horizons · Kalman log-odds · Ljung-Box Q6 · G-test',
-  patterns: 'Longest suffix (len 6), run-rhythm, alternation & trend',
+  patterns: 'v3 Forgetting CTW(2/4/6) · hazard · joint · Exp4 · M-gate',
 };
 
 let openEndMs = 0;
 let lastRenderedAt = '';
 let latestSettledHistory = [];
+let showAllScorecard = false;
 
 function ballClass(n) {
   if (n === 0) return 'b-vr';
@@ -503,11 +506,18 @@ function modelCellHtml(mr) {
 
 function renderScorecard() {
   const list = latestSettledHistory || [];
+  const tbtn = $('scoreToggleBtn');
+  if (tbtn) {
+    tbtn.textContent = showAllScorecard
+      ? `Show latest 50 (${list.length})`
+      : `Show all (${list.length})`;
+  }
   if (!list.length) {
     $('scoreRows').innerHTML = '<tr><td colspan="5" class="empty">No settled predictions yet.</td></tr>';
     return;
   }
-  $('scoreRows').innerHTML = list.slice(0, 50).map(rec => {
+  const visible = showAllScorecard ? list : list.slice(0, 50);
+  $('scoreRows').innerHTML = visible.map(rec => {
     const models = rec.models || {};
     const ad = models.adaptive || {
       pred_bs: rec.pred_bs,
@@ -810,6 +820,10 @@ async function manualRefresh() {
   btn.textContent = '↻ Refresh Live';
 }
 
+$('scoreToggleBtn').onclick = () => {
+  showAllScorecard = !showAllScorecard;
+  renderScorecard();
+};
 $('predictBtn').onclick = manualRefresh;
 setInterval(tickCountdown, 1000);
 setInterval(pollLive, 5000);

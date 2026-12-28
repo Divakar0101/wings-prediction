@@ -29,12 +29,14 @@ import db  # noqa: E402
 
 STATE_PATH = os.path.join(DIR, "state.json")
 LOG_PATH = os.path.join(DIR, "history.csv")
+DRAWS_CSV_PATH = os.path.join(DIR, "draws.csv")
+BACKUP_DIR = os.path.join(DIR, "backups")
 
 LIVE_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M.json"
 HIST_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
 SB_URL = (
     "https://pgebtrwitpxqbthijgni.supabase.co/rest/v1/wingo_draws"
-    "?select=*&game_code=eq.WinGo_1M&order=issue_number.desc&limit=100"
+    "?select=*&game_code=eq.WinGo_1M&order=issue_number.desc&limit=1000"
 )
 SB_KEY = "sb_publishable_v9ZPhXbi1FWcDdIi2JSH_A_Amr6Yeun"
 
@@ -56,9 +58,19 @@ STRATEGIES = [
     "ema_slow",
     "null_50",
 ]
-META_ALPHAS = (0.01, 0.04, 0.12)
+META_ALPHAS = (0.01, 0.04, 0.12, 0.25)
 REGIMES = ("flip", "neutral", "sticky")
-PATTERN_SUBS = ["longest_suffix", "run_rhythm", "alternation", "block_trend"]
+PATTERN_SUBS = [
+    "ctw_d2",
+    "ctw_d4",
+    "ctw_d6",
+    "hazard_rl",
+    "joint_suffix",
+    "alternation_kt",
+    "block_trend_kt",
+    "null_50",
+]
+PATTERN_WINDOW = 200
 
 _STATE_LOCK = threading.Lock()
 
@@ -167,75 +179,82 @@ def _detect_regime(seq, window=10):
     return "neutral"
 
 
-def _hier_ngram_prob(seq, c0, k, prior_p, prior_strength=3.0):
-    """Hierarchical Empirical-Bayes n-gram shrinking sparse matches toward parent."""
+def _hier_ngram_prob(seq, c0, k, prior_p, prior_strength=3.0, recency_decay=0.972):
+    """Recency-decayed Hierarchical Empirical-Bayes n-gram shrinking sparse matches."""
     if len(seq) <= k:
         return prior_p
     pat = tuple(seq[-k:])
-    n0 = n1 = 0
-    for i in range(len(seq) - k):
+    n = len(seq)
+    n0 = n1 = 0.0
+    for i in range(n - k):
         if tuple(seq[i : i + k]) == pat:
+            # Exponentially decay older matches (half-life ~24 draws at 0.972)
+            wt = recency_decay ** (n - k - 1 - i) if recency_decay < 1.0 else 1.0
             if seq[i + k] == c0:
-                n0 += 1
+                n0 += wt
             else:
-                n1 += 1
+                n1 += wt
     return (n0 + prior_strength * prior_p) / (n0 + n1 + prior_strength)
 
 
-def strategy_prob(name, seq, choices, extra_ctx=None):
-    """Return hierarchically shrunk calibrated probability P(next == choices[0])."""
+def strategy_prob(name, seq, choices, extra_ctx=None, recency_decay=0.972):
+    """Return recency-decayed hierarchically shrunk P(next == choices[0])."""
     c0 = choices[0]
     if name == "null_50" or not seq:
         return 0.5
     if name == "markov1":
-        return _hier_ngram_prob(seq, c0, 1, 0.5, prior_strength=2.0)
+        return _hier_ngram_prob(seq, c0, 1, 0.5, prior_strength=2.0, recency_decay=recency_decay)
     if name == "ngram2":
-        p1 = _hier_ngram_prob(seq, c0, 1, 0.5, prior_strength=2.0)
-        return _hier_ngram_prob(seq, c0, 2, p1, prior_strength=3.0)
+        p1 = _hier_ngram_prob(seq, c0, 1, 0.5, prior_strength=2.0, recency_decay=recency_decay)
+        return _hier_ngram_prob(seq, c0, 2, p1, prior_strength=3.0, recency_decay=recency_decay)
     if name == "ngram3":
-        p1 = _hier_ngram_prob(seq, c0, 1, 0.5, prior_strength=2.0)
-        p2 = _hier_ngram_prob(seq, c0, 2, p1, prior_strength=3.0)
-        return _hier_ngram_prob(seq, c0, 3, p2, prior_strength=4.0)
+        p1 = _hier_ngram_prob(seq, c0, 1, 0.5, prior_strength=2.0, recency_decay=recency_decay)
+        p2 = _hier_ngram_prob(seq, c0, 2, p1, prior_strength=3.0, recency_decay=recency_decay)
+        return _hier_ngram_prob(seq, c0, 3, p2, prior_strength=4.0, recency_decay=recency_decay)
     if name == "joint_sc":
-        # Cross-target 4-state Markov (Size x Color) marginalized to target side
         joint = (extra_ctx or {}).get("joint")
         if not joint or len(joint) < 4:
             return 0.5
         last_j = joint[-1]
-        n0 = n1 = 0
-        for i in range(min(len(joint), len(seq)) - 1):
+        n = min(len(joint), len(seq))
+        n0 = n1 = 0.0
+        for i in range(n - 1):
             if joint[i] == last_j:
+                wt = recency_decay ** (n - 2 - i) if recency_decay < 1.0 else 1.0
                 if seq[i + 1] == c0:
-                    n0 += 1
+                    n0 += wt
                 else:
-                    n1 += 1
+                    n1 += wt
         return (n0 + 3.0) / (n0 + n1 + 6.0)
     if name == "digit_ctx":
-        # Conditional probability given exact previous digit (0-9), shrunk toward 0.50
         nums = (extra_ctx or {}).get("nums")
         if not nums or len(nums) < 5:
             return 0.5
         last_d = nums[-1]
-        n0 = n1 = 0
-        for i in range(min(len(nums), len(seq)) - 1):
+        n = min(len(nums), len(seq))
+        n0 = n1 = 0.0
+        for i in range(n - 1):
             if nums[i] == last_d:
+                wt = recency_decay ** (n - 2 - i) if recency_decay < 1.0 else 1.0
                 if seq[i + 1] == c0:
-                    n0 += 1
+                    n0 += wt
                 else:
-                    n1 += 1
+                    n1 += wt
         return (n0 + 3.0) / (n0 + n1 + 6.0)
     if name == "streak_ct":
-        stay = flip = 0
-        for a, b in zip(seq[:-1], seq[1:]):
-            if a == b:
-                stay += 1
+        n = len(seq)
+        stay = flip = 0.0
+        for i in range(n - 1):
+            wt = recency_decay ** (n - 2 - i) if recency_decay < 1.0 else 1.0
+            if seq[i] == seq[i + 1]:
+                stay += wt
             else:
-                flip += 1
+                flip += wt
         p_stay = (stay + 3.0) / (stay + flip + 6.0)
         return p_stay if seq[-1] == c0 else (1.0 - p_stay)
     if name in ("ema_fast", "ema_slow"):
-        alpha = 0.25 if name == "ema_fast" else 0.05
-        prior_w = 3.0 if name == "ema_fast" else 5.0
+        alpha = 0.28 if name == "ema_fast" else 0.06
+        prior_w = 2.5 if name == "ema_fast" else 5.0
         num = prior_w * 0.5
         den = prior_w
         for x in seq[-80:]:
@@ -279,8 +298,8 @@ def compute_live_feedback(settled, model_key, votes_key, actual_key, sub_names, 
     return scores, hits
 
 
-def _adahedge_step(weights, losses, delta_sum, ln_k, mix_alpha=0.0):
-    """One parameter-free AdaHedge update step with optional Fixed-Share mixing."""
+def _adahedge_step(weights, losses, delta_sum, ln_k, mix_alpha=0.0, delta_decay=1.0):
+    """One parameter-free AdaHedge update step with optional discounting & Fixed-Share."""
     K = len(weights)
     eta = ln_k / max(delta_sum, 1e-6)
     eta = max(0.05, min(2.0, eta))
@@ -292,7 +311,7 @@ def _adahedge_step(weights, losses, delta_sum, ln_k, mix_alpha=0.0):
     z = sum(exps) or 1e-12
     m_loss = min_l - (1.0 / eta) * math.log(z)
     gap = max(0.0, h_loss - m_loss)
-    delta_sum += gap
+    delta_sum = max(0.5, delta_decay * delta_sum + gap)
 
     # Normalized weights + optional Fixed-Share floor
     norm = [e / z for e in exps]
@@ -302,20 +321,20 @@ def _adahedge_step(weights, losses, delta_sum, ln_k, mix_alpha=0.0):
 
 
 def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=False):
-    """v3 Adaptive Ensemble:
-    - 9 hierarchical-Bayes calibrated experts (incl. cross-target joint & digit_ctx & null_50)
-    - Multi-speed Fixed-Share AdaHedge over META_ALPHAS (0.01, 0.04, 0.12)
-    - Outer AdaHedge meta-loop choosing optimal adaptation speed automatically
-    - Contextual Exp4 per-regime weights (flip / neutral / sticky)
-    - Online temperature scaling (T >= 1.0) on log-odds via SGD on log-loss
-    - Anytime-valid test martingale evidence gate boosting null_50 when M_t <= 1
+    """v4 Fast-Adapting Ensemble:
+    - 9 recency-decayed hierarchical-Bayes experts (half-life ~24 draws)
+    - Discounted AdaHedge (delta_decay=0.94 => learning rate never freezes)
+    - 4-speed Fixed-Share meta-loop (0.01, 0.04, 0.12, 0.25)
+    - Faster Exp4 contextual regime ramp (flip / neutral / sticky)
+    - Page-Hinkley / CUSUM changepoint soft-reset on abrupt loss spikes
+    - Local decayed evidence gate (fast recovery) + global audit martingale
     """
     K = len(STRATEGIES)
     M = len(META_ALPHAS)
     ln_k = math.log(K)
     ln_m = math.log(M)
 
-    # Multi-speed inner AdaHedge trackers
+    # Multi-speed inner Discounted AdaHedge trackers
     sub_w = [[1.0 / K] * K for _ in range(M)]
     sub_delta = [0.5] * M
 
@@ -328,13 +347,18 @@ def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=Fa
     reg_delta = {r: 0.5 for r in REGIMES}
     reg_cnt = {r: 0 for r in REGIMES}
 
-    # Online temperature scaling (T >= 1.0) & anytime-valid test martingale
+    # Online temperature scaling (T >= 1.0) & dual martingales (global audit + local gate)
     temp = 1.15
     log_martingale = 0.0
+    log_m_local = 0.0
+
+    # CUSUM changepoint detector on log-loss surprise relative to ln(2)
+    cusum = 0.0
+    cusum_resets = 0
+    ln2 = math.log(2.0)
 
     hits = {s: [0, 0] for s in STRATEGIES}
 
-    # Optional cross-target context aligned with `seq`
     joint_full = [f"{d['bs'][0]}{d['col'][0]}" for d in draws] if draws and len(draws) == len(seq) else None
     nums_full = [d["n"] for d in draws] if draws and len(draws) == len(seq) else None
 
@@ -350,7 +374,6 @@ def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=Fa
         actual = seq[idx]
         y = 1.0 if actual == choices[0] else 0.0
 
-        # Compute calibrated expert probabilities
         probs = [max(1e-6, min(1.0 - 1e-6, strategy_prob(s, hist, choices, extra_ctx=ctx))) for s in STRATEGIES]
         losses = [-math.log(p if y == 1.0 else (1.0 - p)) for p in probs]
 
@@ -360,7 +383,7 @@ def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=Fa
                 if (probs[j] > 0.5) == (y == 1.0):
                     hits[s][0] += 1
 
-        # Inner multi-speed Fixed-Share AdaHedge predictions & updates
+        # Inner 4-speed Discounted Fixed-Share AdaHedge
         speed_preds = []
         speed_losses = []
         for a_idx, ma in enumerate(META_ALPHAS):
@@ -369,33 +392,49 @@ def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=Fa
             pa_true = max(1e-6, min(1.0 - 1e-6, pa if y == 1.0 else (1.0 - pa)))
             speed_losses.append(-math.log(pa_true))
             sub_w[a_idx], sub_delta[a_idx], last_eta = _adahedge_step(
-                sub_w[a_idx], losses, sub_delta[a_idx], ln_k, mix_alpha=ma
+                sub_w[a_idx], losses, sub_delta[a_idx], ln_k, mix_alpha=ma, delta_decay=0.94
             )
 
-        # Global blend from outer meta-Hedge BEFORE updating meta_w
         p_global = sum(meta_w[a_idx] * speed_preds[a_idx] for a_idx in range(M))
-        meta_w, meta_delta, _ = _adahedge_step(meta_w, speed_losses, meta_delta, ln_m, mix_alpha=0.02)
+        meta_w, meta_delta, _ = _adahedge_step(
+            meta_w, speed_losses, meta_delta, ln_m, mix_alpha=0.04, delta_decay=0.94
+        )
 
-        # Contextual regime blend (Exp4) once regime has enough observations
+        # Faster Exp4 regime blend
         p_reg = sum(reg_w[regime][j] * probs[j] for j in range(K))
         reg_w[regime], reg_delta[regime], _ = _adahedge_step(
-            reg_w[regime], losses, reg_delta[regime], ln_k, mix_alpha=0.04
+            reg_w[regime], losses, reg_delta[regime], ln_k, mix_alpha=0.05, delta_decay=0.94
         )
         reg_cnt[regime] += 1
-        r_blend = min(0.4, reg_cnt[regime] / 40.0)
+        r_blend = min(0.5, reg_cnt[regime] / 20.0)
         p_raw = (1.0 - r_blend) * p_global + r_blend * p_reg
 
-        # Online temperature scaling (SGD on log-loss w.r.t. log-temp)
+        # Online temperature scaling (faster step 0.12)
         raw_logit = _logit(p_raw)
         p_cal = _sigmoid(raw_logit / temp)
         grad_inv_t = (p_cal - y) * raw_logit
-        # Update 1/T (clamped to [0.16, 1.0] => T in [1.0, 6.25])
-        inv_t = max(0.16, min(1.0, (1.0 / temp) - 0.08 * grad_inv_t))
+        inv_t = max(0.16, min(1.0, (1.0 / temp) - 0.12 * grad_inv_t))
         temp = 1.0 / inv_t
 
-        # Update anytime-valid test martingale vs p=0.50 null
+        # Update global audit martingale & decayed local evidence gate
         p_true_cal = max(1e-6, min(1.0 - 1e-6, p_cal if y == 1.0 else (1.0 - p_cal)))
-        log_martingale += math.log(p_true_cal / 0.5)
+        ll_step = -math.log(p_true_cal)
+        log_gain = ln2 - ll_step
+        log_martingale += log_gain
+        log_m_local = 0.93 * log_m_local + log_gain
+
+        # CUSUM changepoint soft-reset when cumulative loss surprise > threshold
+        cusum = max(0.0, cusum + (ll_step - ln2 - 0.02))
+        if cusum > 1.25:
+            cusum = 0.0
+            cusum_resets += 1
+            for a_idx in range(M):
+                sub_w[a_idx] = [0.5 * w + 0.5 / K for w in sub_w[a_idx]]
+                sub_delta[a_idx] = 0.5
+            meta_w = [0.5 * w + 0.5 / M for w in meta_w]
+            meta_delta = 0.5
+            temp = max(1.0, 0.5 * temp + 0.5 * 1.15)
+            log_m_local *= 0.5
 
     # Final next-step prediction
     cur_ctx = {"joint": joint_full, "nums": nums_full} if joint_full is not None else None
@@ -410,18 +449,15 @@ def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=Fa
         for j in range(K)
     }
 
-    # Global effective weights across speeds
     eff_global = [sum(meta_w[a_idx] * sub_w[a_idx][j] for a_idx in range(M)) for j in range(K)]
-    r_blend = min(0.4, reg_cnt[cur_regime] / 40.0)
-    eff_w = [
-        (1.0 - r_blend) * eff_global[j] + r_blend * reg_w[cur_regime][j]
-        for j in range(K)
-    ]
+    r_blend = min(0.5, reg_cnt[cur_regime] / 20.0)
+    eff_w = [(1.0 - r_blend) * eff_global[j] + r_blend * reg_w[cur_regime][j] for j in range(K)]
 
-    # Anytime-valid evidence gate: smoothly shrink toward null_50 when M_t <= 1
+    # Use decayed local evidence gate for fast recovery after cold patches
     mart_val = math.exp(max(-30.0, min(30.0, log_martingale)))
+    local_m_val = math.exp(max(-15.0, min(15.0, log_m_local)))
     null_idx = STRATEGIES.index("null_50")
-    evidence_gate = max(0.25, min(1.0, mart_val))  # 0.25 when no evidence, 1.0 when M >= 1
+    evidence_gate = max(0.30, min(1.0, local_m_val))
     if evidence_gate < 1.0:
         for j in range(K):
             if j == null_idx:
@@ -449,6 +485,8 @@ def adaptive_ensemble(seq, choices, live_scores=None, draws=None, return_meta=Fa
             "temp": round(temp, 2),
             "eta": round(last_eta, 3),
             "martingale": round(mart_val, 3),
+            "local_m": round(local_m_val, 3),
+            "resets": cusum_resets,
             "log_m": round(log_martingale, 3),
             "meta_weights": {f"a={META_ALPHAS[i]}": round(meta_w[i] * 100, 1) for i in range(M)},
             "probs": probs_map,
@@ -667,135 +705,399 @@ def run_stats_model(draws, settled):
 
 
 # ============================================================
-# Model 3: Complete Previous Patterns & Trend Analysis
+# Model 3 (v3): Forgetting Multi-Depth CTW (d=2,4,6) +
+#   Hazard-Rate Run-Length + Cross-Target Joint Suffix +
+#   Multi-Speed Meta-AdaHedge + Exp4 Regimes + Temp Cal +
+#   Martingale Gate + Adaptive Digit-Cue Feedback
 # ============================================================
-def _pattern_sub_vote(name, seq, choices):
-    if len(seq) < 6:
-        return None
-    if name == "longest_suffix":
-        # Check longest matching suffix from length 6 down to 2
-        for k in range(min(6, len(seq) - 2), 1, -1):
-            pat = tuple(seq[-k:])
-            nxt = Counter(seq[i + k] for i in range(len(seq) - k) if tuple(seq[i : i + k]) == pat)
-            if nxt and nxt[choices[0]] != nxt[choices[1]]:
-                return choices[0] if nxt[choices[0]] > nxt[choices[1]] else choices[1]
-        return None
-    if name == "run_rhythm":
-        # Match last run-length pattern (same symbol & capped len <=4)
-        rl = run_lengths(seq)
-        if len(rl) < 4:
-            return None
-        cur_sym, cur_len = rl[-1]
-        prev_sym, prev_len = rl[-2]
-        # Look for earlier occurrences of (prev_sym, prev_len) followed by cur_sym
-        extend, flip = 0, 0
-        for i in range(len(rl) - 3):
-            if rl[i][0] == prev_sym and rl[i][1] == prev_len and rl[i + 1][0] == cur_sym:
-                if rl[i + 1][1] > cur_len:
-                    extend += 1
-                else:
-                    flip += 1
-        if extend == flip:
-            return None
-        other = choices[1] if cur_sym == choices[0] else choices[0]
-        return cur_sym if extend > flip else other
-    if name == "alternation":
-        # Measure flip rate over last 12 transitions
+def _log_add_exp(a, b):
+    if a > b:
+        return a + math.log1p(math.exp(b - a))
+    return b + math.log1p(math.exp(a - b))
+
+
+class _CTWNode:
+    __slots__ = ("c0", "c1", "log_kt", "log_w", "child0", "child1")
+
+    def __init__(self):
+        self.c0 = 0.0
+        self.c1 = 0.0
+        self.log_kt = 0.0
+        self.log_w = 0.0
+        self.child0 = None
+        self.child1 = None
+
+
+class _BinaryCTW:
+    """Forgetting Context Tree Weighting over binary suffix trees of depth 0..D."""
+
+    def __init__(self, depth=6, forget=1.0):
+        self.depth = depth
+        self.forget = forget
+        self.root = _CTWNode()
+
+    def _update_node(self, node, bit, ctx, d):
+        # Update KT log-probability sequentially with optional forgetting factor
+        cnt = node.c1 if bit else node.c0
+        tot = node.c0 + node.c1
+        node.log_kt += math.log((cnt + 0.5) / (tot + 1.0))
+        if self.forget < 1.0:
+            node.c0 *= self.forget
+            node.c1 *= self.forget
+        if bit:
+            node.c1 += 1.0
+        else:
+            node.c0 += 1.0
+
+        if d == self.depth:
+            node.log_w = node.log_kt
+            return
+
+        c_bit = ctx[d]
+        if c_bit == 0:
+            if node.child0 is None:
+                node.child0 = _CTWNode()
+            self._update_node(node.child0, bit, ctx, d + 1)
+        else:
+            if node.child1 is None:
+                node.child1 = _CTWNode()
+            self._update_node(node.child1, bit, ctx, d + 1)
+
+        lw0 = node.child0.log_w if node.child0 is not None else 0.0
+        lw1 = node.child1.log_w if node.child1 is not None else 0.0
+        node.log_w = _log_add_exp(node.log_kt, lw0 + lw1) - math.log(2.0)
+
+    def _predict_ratio(self, node, bit, ctx, d):
+        cnt = node.c1 if bit else node.c0
+        tot = node.c0 + node.c1
+        new_log_kt = node.log_kt + math.log((cnt + 0.5) / (tot + 1.0))
+        if d == self.depth:
+            return new_log_kt
+        c_bit = ctx[d]
+        if c_bit == 0:
+            lw0 = self._predict_ratio(node.child0, bit, ctx, d + 1) if node.child0 is not None else math.log(0.5)
+            lw1 = node.child1.log_w if node.child1 is not None else 0.0
+        else:
+            lw0 = node.child0.log_w if node.child0 is not None else 0.0
+            lw1 = self._predict_ratio(node.child1, bit, ctx, d + 1) if node.child1 is not None else math.log(0.5)
+        return _log_add_exp(new_log_kt, lw0 + lw1) - math.log(2.0)
+
+    def update(self, bit, hist_bits):
+        ctx = [hist_bits[-1 - i] for i in range(self.depth)]
+        self._update_node(self.root, bit, ctx, 0)
+
+    def predict_p1(self, hist_bits):
+        if len(hist_bits) < self.depth:
+            return 0.5
+        ctx = [hist_bits[-1 - i] for i in range(self.depth)]
+        lw_before = self.root.log_w
+        lw1 = self._predict_ratio(self.root, 1, ctx, 0)
+        return max(1e-6, min(1.0 - 1e-6, math.exp(lw1 - lw_before)))
+
+    def bits_per_symbol(self, n_symbols):
+        if n_symbols <= 0:
+            return 1.0
+        return -self.root.log_w / (n_symbols * math.log(2.0))
+
+
+def _hazard_run_length_prob(seq, c0):
+    """Empirical run-length hazard h(len) = P(flip | streak len = L), shrunk to global flip rate."""
+    if len(seq) < 10:
+        return 0.5
+    rl = run_lengths(seq[-PATTERN_WINDOW:])
+    # Global flip rate across all transitions
+    flips_tot = sum(1 for a, b in zip(seq[:-1], seq[1:]) if a != b)
+    global_flip = (flips_tot + 3.0) / (max(len(seq) - 1, 0) + 6.0)
+
+    cur_sym, cur_len = rl[-1]
+    bucket = min(cur_len, 4)  # cap at 4+ for statistical support
+    survive = end = 0
+    for _, rlen in rl[:-1]:
+        if rlen >= bucket:
+            if rlen == bucket:
+                end += 1
+            else:
+                survive += 1
+    # Hierarchical shrinkage toward global flip rate
+    prior_s = 6.0
+    p_flip = (end + prior_s * global_flip) / (end + survive + prior_s)
+    return (1.0 - p_flip) if cur_sym == c0 else p_flip
+
+
+def _joint_suffix_prob(seq, joint_seq, c0):
+    """Hierarchical cross-target suffix expert using Size x Color (+ Violet) states."""
+    if not joint_seq or len(joint_seq) < 6:
+        return 0.5
+    n = min(len(seq), len(joint_seq))
+    # Order-1 joint -> target prior
+    last1 = joint_seq[n - 1]
+    n0 = n1 = 0
+    for i in range(n - 1):
+        if joint_seq[i] == last1:
+            if seq[i + 1] == c0:
+                n0 += 1
+            else:
+                n1 += 1
+    p1 = (n0 + 3.0) / (n0 + n1 + 6.0)
+    # Order-2 joint shrunk toward order-1
+    last2 = (joint_seq[n - 2], joint_seq[n - 1])
+    m0 = m1 = 0
+    for i in range(n - 2):
+        if (joint_seq[i], joint_seq[i + 1]) == last2:
+            if seq[i + 2] == c0:
+                m0 += 1
+            else:
+                m1 += 1
+    return (m0 + 4.0 * p1) / (m0 + m1 + 4.0)
+
+
+def _pattern_sub_prob(name, seq, choices, ctw_map=None, joint_seq=None):
+    c0 = choices[0]
+    if name == "null_50" or len(seq) < 8:
+        return 0.5
+    if name in ("ctw_d2", "ctw_d4", "ctw_d6"):
+        if ctw_map and name in ctw_map:
+            return ctw_map[name]
+        return 0.5
+    if name == "hazard_rl":
+        return _hazard_run_length_prob(seq, c0)
+    if name == "joint_suffix":
+        return _joint_suffix_prob(seq, joint_seq, c0)
+    if name == "alternation_kt":
         tail = seq[-13:]
         flips = sum(1 for a, b in zip(tail[:-1], tail[1:]) if a != b)
-        other = choices[1] if seq[-1] == choices[0] else choices[0]
-        if flips >= 7:
-            return other  # zig-zagging → expect flip
-        if flips <= 4:
-            return seq[-1]  # sticky/trending → expect continuation
-        return None
-    if name == "block_trend":
-        # Compare 2-run momentum: if last 2 completed runs favoured one side, follow it
+        p_flip = (flips + 3.0) / (max(len(tail) - 1, 0) + 6.0)
+        return (1.0 - p_flip) if seq[-1] == c0 else p_flip
+    if name == "block_trend_kt":
         tail = seq[-20:]
-        cnt = Counter(tail)
-        if abs(cnt[choices[0]] - cnt[choices[1]]) >= 4:
-            return choices[0] if cnt[choices[0]] > cnt[choices[1]] else choices[1]
-        return seq[-1]
-    return None
+        cnt0 = sum(1 for x in tail if x == c0)
+        return (cnt0 + 4.0) / (len(tail) + 8.0)
+    return 0.5
 
 
-def _run_pattern_binary(seq, choices, live_scores=None, decay=0.84, lookback=45, eta=0.65):
-    start = max(10, len(seq) - lookback)
-    scores = {s: 0.0 for s in PATTERN_SUBS}
+def _run_pattern_binary(seq, choices, joint_seq=None, live_scores=None):
+    """v3 Patterns: Forgetting CTW (d=2,4,6) + hazard + joint + Meta-AdaHedge + Exp4 + Temp + M."""
+    c0, c1 = choices[0], choices[1]
+    bits = [1 if x == c0 else 0 for x in seq]
+    K = len(PATTERN_SUBS)
+    M = len(META_ALPHAS)
+    ln_k = math.log(K)
+    ln_m = math.log(M)
+
+    # 3 forgetting CTW trees (shallow/medium/deep)
+    ctw2 = _BinaryCTW(depth=2, forget=0.988)
+    ctw4 = _BinaryCTW(depth=4, forget=0.992)
+    ctw6 = _BinaryCTW(depth=6, forget=0.995)
+
+    # Multi-speed Fixed-Share AdaHedge trackers
+    sub_w = [[1.0 / K] * K for _ in range(M)]
+    sub_delta = [0.5] * M
+    meta_w = [1.0 / M] * M
+    meta_delta = 0.5
+
+    # Contextual Exp4 regime weights
+    reg_w = {r: [1.0 / K] * K for r in REGIMES}
+    reg_delta = {r: 0.5 for r in REGIMES}
+    reg_cnt = {r: 0 for r in REGIMES}
+
+    # Online temperature scaling & anytime-valid test martingale
+    temp = 1.15
+    log_martingale = 0.0
+    ctw_symbols = 0
+
+    start = 6
+    # Warm trees cleanly from full archive (forgetting weights recent 200 draws heaviest)
     for idx in range(start, len(seq)):
-        w_time = decay ** (len(seq) - 1 - idx)
         hist = seq[:idx]
-        actual = seq[idx]
-        for s in PATTERN_SUBS:
-            v = _pattern_sub_vote(s, hist, choices)
-            if v is not None:
-                scores[s] += w_time if v == actual else -0.55 * w_time
+        hist_b = bits[:idx]
+        j_hist = joint_seq[:idx] if joint_seq is not None else None
+        y_bit = bits[idx]
+        y = float(y_bit)
 
-    if live_scores:
-        for s in PATTERN_SUBS:
-            scores[s] += 1.5 * live_scores.get(s, 0.0)
+        ctw_map = {
+            "ctw_d2": ctw2.predict_p1(hist_b),
+            "ctw_d4": ctw4.predict_p1(hist_b),
+            "ctw_d6": ctw6.predict_p1(hist_b),
+        }
+        probs = [
+            max(1e-6, min(1.0 - 1e-6, _pattern_sub_prob(s, hist, choices, ctw_map=ctw_map, joint_seq=j_hist)))
+            for s in PATTERN_SUBS
+        ]
+        losses = [-math.log(p if y == 1.0 else (1.0 - p)) for p in probs]
 
-    mx = max(scores.values())
-    exps = {s: math.exp(eta * (scores[s] - mx)) for s in PATTERN_SUBS}
-    tot = sum(exps.values()) or 1.0
-    weights = {s: exps[s] / tot for s in PATTERN_SUBS}
+        # Only run Meta-AdaHedge / calibration updates on the recent evaluation span
+        if idx >= max(start, len(seq) - PATTERN_WINDOW):
+            regime = _detect_regime(hist)
+            speed_preds = []
+            speed_losses = []
+            for a_idx, ma in enumerate(META_ALPHAS):
+                pa = sum(sub_w[a_idx][j] * probs[j] for j in range(K))
+                speed_preds.append(pa)
+                pa_true = max(1e-6, min(1.0 - 1e-6, pa if y == 1.0 else (1.0 - pa)))
+                speed_losses.append(-math.log(pa_true))
+                sub_w[a_idx], sub_delta[a_idx], _ = _adahedge_step(
+                    sub_w[a_idx], losses, sub_delta[a_idx], ln_k, mix_alpha=ma
+                )
+            p_global = sum(meta_w[a_idx] * speed_preds[a_idx] for a_idx in range(M))
+            meta_w, meta_delta, _ = _adahedge_step(meta_w, speed_losses, meta_delta, ln_m, mix_alpha=0.02)
 
-    votes = {}
-    vt = {choices[0]: 0.0, choices[1]: 0.0}
-    for s in PATTERN_SUBS:
-        v = _pattern_sub_vote(s, seq, choices)
-        votes[s] = v
-        if v in vt:
-            vt[v] += weights[s]
+            p_reg = sum(reg_w[regime][j] * probs[j] for j in range(K))
+            reg_w[regime], reg_delta[regime], _ = _adahedge_step(
+                reg_w[regime], losses, reg_delta[regime], ln_k, mix_alpha=0.04
+            )
+            reg_cnt[regime] += 1
+            r_blend = min(0.4, reg_cnt[regime] / 40.0)
+            p_raw = (1.0 - r_blend) * p_global + r_blend * p_reg
 
-    denom = sum(vt.values()) or 1.0
-    if vt[choices[0]] >= vt[choices[1]]:
-        return choices[0], vt[choices[0]] / denom, votes, weights
-    return choices[1], vt[choices[1]] / denom, votes, weights
+            raw_logit = _logit(p_raw)
+            p_cal = _sigmoid(raw_logit / temp)
+            grad_inv_t = (p_cal - y) * raw_logit
+            inv_t = max(0.16, min(1.0, (1.0 / temp) - 0.08 * grad_inv_t))
+            temp = 1.0 / inv_t
+
+            p_true_cal = max(1e-6, min(1.0 - 1e-6, p_cal if y == 1.0 else (1.0 - p_cal)))
+            log_martingale += math.log(p_true_cal / 0.5)
+
+        ctw2.update(y_bit, hist_b)
+        ctw4.update(y_bit, hist_b)
+        ctw6.update(y_bit, hist_b)
+        ctw_symbols += 1
+
+    # Next-step predictions
+    cur_regime = _detect_regime(seq)
+    next_ctw = {
+        "ctw_d2": ctw2.predict_p1(bits),
+        "ctw_d4": ctw4.predict_p1(bits),
+        "ctw_d6": ctw6.predict_p1(bits),
+    }
+    cur_probs = [
+        _pattern_sub_prob(s, seq, choices, ctw_map=next_ctw, joint_seq=joint_seq)
+        for s in PATTERN_SUBS
+    ]
+    eff_global = [sum(meta_w[a_idx] * sub_w[a_idx][j] for a_idx in range(M)) for j in range(K)]
+    r_blend = min(0.4, reg_cnt[cur_regime] / 40.0)
+    eff_w = [(1.0 - r_blend) * eff_global[j] + r_blend * reg_w[cur_regime][j] for j in range(K)]
+
+    # Anytime-valid evidence gate shrinking toward null_50 when M_t <= 1
+    mart_val = math.exp(max(-30.0, min(30.0, log_martingale)))
+    null_idx = PATTERN_SUBS.index("null_50")
+    evidence_gate = max(0.25, min(1.0, mart_val))
+    if evidence_gate < 1.0:
+        for j in range(K):
+            if j == null_idx:
+                continue
+            reclaimed = eff_w[j] * (1.0 - evidence_gate)
+            eff_w[j] -= reclaimed
+            eff_w[null_idx] += reclaimed
+    wt_sum = sum(eff_w) or 1.0
+    eff_w = [w / wt_sum for w in eff_w]
+
+    p_raw = sum(eff_w[j] * cur_probs[j] for j in range(K))
+    p_mix = _sigmoid(_logit(p_raw) / temp)
+    bpd = ctw6.bits_per_symbol(ctw_symbols)
+
+    votes = {
+        PATTERN_SUBS[j]: (
+            None if abs(cur_probs[j] - 0.5) < 1e-6
+            else (c0 if cur_probs[j] > 0.5 else c1)
+        )
+        for j in range(K)
+    }
+    probs_map = {PATTERN_SUBS[j]: round(cur_probs[j], 4) for j in range(K)}
+    w_map = {PATTERN_SUBS[j]: eff_w[j] for j in range(K)}
+    meta = {
+        "regime": cur_regime,
+        "temp": round(temp, 2),
+        "martingale": round(mart_val, 3),
+        "bpd": round(bpd, 4),
+        "probs": probs_map,
+    }
+
+    if p_mix > 0.5 + 1e-9:
+        return c0, p_mix, votes, w_map, meta
+    if p_mix < 0.5 - 1e-9:
+        return c1, 1.0 - p_mix, votes, w_map, meta
+    return c0, 0.5, votes, w_map, meta
+
+
+def _adaptive_digit_pattern_scores(nums):
+    """Score digits 0-9 using 4 pattern cues re-weighted online by log-loss feedback."""
+    cues = ("triple", "pair", "single", "delta10")
+    K = len(cues)
+    w = [1.0 / K] * K
+    delta = 0.5
+    ln_k = math.log(K)
+    N = len(nums)
+
+    def cue_dist(name, hist):
+        dist = [0.1] * 10
+        nh = len(hist)
+        if name in ("triple", "pair", "single"):
+            k = {"triple": 3, "pair": 2, "single": 1}[name]
+            if nh > k:
+                pat = tuple(hist[-k:])
+                for i in range(nh - k):
+                    if tuple(hist[i : i + k]) == pat:
+                        dist[hist[i + k]] += 1.0
+        elif name == "delta10" and nh >= 3:
+            last_d = (hist[-1] - hist[-2]) % 10
+            for i in range(1, nh - 1):
+                if (hist[i] - hist[i - 1]) % 10 == last_d:
+                    dist[hist[i + 1]] += 1.0
+        s = sum(dist) or 1.0
+        # Strong Dirichlet smoothing (prior=1.0 per digit => shrunk toward uniform 0.10)
+        return [(c + 0.9) / (s + 9.0) for c in dist]
+
+    start = max(10, N - 120)
+    for idx in range(start, N):
+        hist = nums[:idx]
+        y = nums[idx]
+        dists = [cue_dist(c, hist) for c in cues]
+        losses = [-math.log(max(1e-6, d[y])) for d in dists]
+        w, delta, _ = _adahedge_step(w, losses, delta, ln_k, mix_alpha=0.04)
+
+    final_dists = [cue_dist(c, nums) for c in cues]
+    blended = [sum(w[j] * final_dists[j][d] for j in range(K)) for d in range(10)]
+    return blended
 
 
 def run_patterns_model(draws, settled):
+    """v3 Patterns & Trends: forgetting multi-depth CTW + hazard + joint + feedback."""
     bs_seq = [d["bs"] for d in draws]
     col_seq = [d["col"] for d in draws]
-    nums = [d["n"] for d in draws]
+    # Joint cross-target state includes Violet flag (0/5)
+    joint_seq = [
+        f"{d['bs'][0]}{d['col'][0]}{'V' if d['n'] in (0, 5) else ''}"
+        for d in draws
+    ]
+    nums = [d["n"] for d in draws[-PATTERN_WINDOW:]]
 
-    live_bs_sc, _ = compute_live_feedback(settled, "patterns", "bs_votes", "actual_bs", PATTERN_SUBS)
-    live_col_sc, _ = compute_live_feedback(settled, "patterns", "col_votes", "actual_col", PATTERN_SUBS)
+    bs_pick, bs_conf, bs_v, bs_w, bs_meta = _run_pattern_binary(bs_seq, ["Big", "Small"], joint_seq=joint_seq)
+    col_pick, col_conf, col_v, col_w, col_meta = _run_pattern_binary(col_seq, ["Red", "Green"], joint_seq=joint_seq)
 
-    bs_pick, bs_conf, bs_v, bs_w = _run_pattern_binary(bs_seq, ["Big", "Small"], live_scores=live_bs_sc)
-    col_pick, col_conf, col_v, col_w = _run_pattern_binary(col_seq, ["Red", "Green"], live_scores=live_col_sc)
-
-    # Longest exact suffix info for UI display
     def find_suffix(seq):
-        for k in range(min(6, len(seq) - 2), 1, -1):
-            pat = tuple(seq[-k:])
-            nxt = Counter(seq[i + k] for i in range(len(seq) - k) if tuple(seq[i : i + k]) == pat)
-            if nxt:
+        sub = seq[-PATTERN_WINDOW:]
+        for k in range(min(6, len(sub) - 2), 1, -1):
+            pat = tuple(sub[-k:])
+            nxt = Counter(sub[i + k] for i in range(len(sub) - k) if tuple(sub[i : i + k]) == pat)
+            if sum(nxt.values()) >= 3:
                 top_val, top_c = nxt.most_common(1)[0]
                 return f"{''.join(x[0] for x in pat)}→{top_val[0]} ({top_c}/{sum(nxt.values())})"
-        return "none"
+        return "none (n<3)"
 
-    # Digit scoring via exact pair/triple match + repeating mod-10 delta
-    num_scores = Counter()
-    for k, boost in ((3, 6.0), (2, 3.5), (1, 1.0)):
-        if len(nums) > k:
-            pat = tuple(nums[-k:])
-            for i in range(len(nums) - k):
-                if tuple(nums[i : i + k]) == pat:
-                    num_scores[nums[i + k]] += boost
-    if len(nums) >= 3:
-        last_delta = (nums[-1] - nums[-2]) % 10
-        for i in range(1, len(nums) - 1):
-            if (nums[i] - nums[i - 1]) % 10 == last_delta:
-                num_scores[nums[i + 1]] += 1.2
+    digit_probs = _adaptive_digit_pattern_scores(nums)
+    num_scores = {}
     for d in range(10):
-        if ("Big" if d >= 5 else "Small") == bs_pick:
-            num_scores[d] += 0.6
-        if ("Red" if d % 2 == 0 else "Green") == col_pick:
-            num_scores[d] += 0.6
-    top_nums = [d for d, _ in num_scores.most_common(3)]
+        p_sz = bs_conf if (("Big" if d >= 5 else "Small") == bs_pick) else (1.0 - bs_conf)
+        p_cl = col_conf if (("Red" if d % 2 == 0 else "Green") == col_pick) else (1.0 - col_conf)
+        num_scores[d] = digit_probs[d] * (0.5 + p_sz) * (0.5 + p_cl)
+    top_nums = [d for d, _ in sorted(num_scores.items(), key=lambda kv: kv[1], reverse=True)[:3]]
 
-    detail = f"BS:{find_suffix(bs_seq)} · Col:{find_suffix(col_seq)}"
+    detail = (
+        f"v3 CTW(2/4/6)={bs_meta['bpd']:.3f}/{col_meta['bpd']:.3f} b/d · "
+        f"reg={bs_meta['regime']}/{col_meta['regime']} · T={bs_meta['temp']:.2f}/{col_meta['temp']:.2f} · "
+        f"M={bs_meta['martingale']:.2f}/{col_meta['martingale']:.2f} · n={len(draws)}"
+    )
     return {
         "bs": bs_pick,
         "bs_conf": round(bs_conf * 100, 1),
@@ -805,8 +1107,11 @@ def run_patterns_model(draws, settled):
         "detail": detail,
         "bs_votes": bs_v,
         "col_votes": col_v,
+        "bs_probs": bs_meta["probs"],
+        "col_probs": col_meta["probs"],
         "bs_weights": {k: round(v * 100, 1) for k, v in bs_w.items()},
         "col_weights": {k: round(v * 100, 1) for k, v in col_w.items()},
+        "meta": {"bs": bs_meta, "col": col_meta, "window": len(draws), "bs_suffix": find_suffix(bs_seq), "col_suffix": find_suffix(col_seq)},
     }
 
 
@@ -815,10 +1120,56 @@ def run_patterns_model(draws, settled):
 # ============================================================
 def reset_state():
     with _STATE_LOCK:
-        db.reset_predictions()
+        now_iso = datetime.datetime.now(TZ).isoformat()
         if os.path.exists(LOG_PATH):
-            os.remove(LOG_PATH)
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            stamp = datetime.datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+            os.replace(LOG_PATH, os.path.join(BACKUP_DIR, f"history_{stamp}.csv"))
+        db.reset_predictions(archived_at=now_iso)
         return {"pending": {}, "settled": []}
+
+
+def _compact_settled_history(settled):
+    """Return full settled history (newest first) without bulky per-strategy vote maps."""
+    out = []
+    for rec in reversed(settled):
+        compact_models = {}
+        for mk, mv in (rec.get("models") or {}).items():
+            if not mv:
+                continue
+            compact_models[mk] = {
+                "pred_bs": mv["pred_bs"],
+                "pred_col": mv["pred_col"],
+                "pred_nums": mv.get("pred_nums") or [],
+                "bs_conf": mv.get("bs_conf"),
+                "col_conf": mv.get("col_conf"),
+                "bs_hit": mv["bs_hit"],
+                "col_hit": mv["col_hit"],
+                "num_hit": mv["num_hit"],
+            }
+        out.append({
+            "issue": rec["issue"],
+            "pred_bs": rec["pred_bs"],
+            "actual_bs": rec["actual_bs"],
+            "bs_hit": rec["bs_hit"],
+            "pred_col": rec["pred_col"],
+            "actual_col": rec["actual_col"],
+            "col_hit": rec["col_hit"],
+            "pred_nums": rec.get("pred_nums") or [],
+            "actual_num": rec["actual_num"],
+            "num_hit": rec["num_hit"],
+            "models": compact_models,
+            "settled_at": rec.get("settled_at"),
+        })
+    return out
+
+
+def sync_csv_exports(force=False):
+    """Ensure draws.csv and history.csv reflect the complete SQLite history."""
+    if force or not os.path.exists(DRAWS_CSV_PATH):
+        db.export_draws_csv(DRAWS_CSV_PATH)
+    if force or not os.path.exists(LOG_PATH):
+        db.export_history_csv(LOG_PATH)
 
 
 def append_csv(row):
@@ -926,7 +1277,18 @@ def _calc_stats(rows):
 
 
 def summarize_stats(settled):
-    return _calc_stats(settled)
+    rows = []
+    for rec in settled:
+        ad = (rec.get("models") or {}).get("adaptive") or {}
+        if rec.get("bs_conf") is not None or rec.get("col_conf") is not None or not ad:
+            rows.append(rec)
+        else:
+            rows.append({
+                **rec,
+                "bs_conf": ad.get("bs_conf"),
+                "col_conf": ad.get("col_conf"),
+            })
+    return _calc_stats(rows)
 
 
 def summarize_model_stats(settled):
@@ -953,10 +1315,27 @@ def get_cached_state():
         pending = db.load_pending()
         return {
             "db_draws": db.count_draws(),
+            "archived_settled": db.count_archived(),
             "stats": summarize_stats(settled),
             "model_stats": summarize_model_stats(settled),
-            "settled_history": list(reversed(settled[-100:])),
+            "settled_history": _compact_settled_history(settled),
             "pending": pending,
+        }
+
+
+def get_full_history():
+    with _STATE_LOCK:
+        settled = db.load_all_settled()
+        draws = db.get_all_draws()
+        return {
+            "db_draws": len(draws),
+            "draws_from": draws[0]["issue"] if draws else None,
+            "draws_to": draws[-1]["issue"] if draws else None,
+            "settled_count": len(settled),
+            "archived_settled": db.count_archived(),
+            "stats": summarize_stats(settled),
+            "model_stats": summarize_model_stats(settled),
+            "settled_history": _compact_settled_history(settled),
         }
 
 
@@ -992,11 +1371,17 @@ def fetch_all_sources():
     if not live or not (live.get("current") or {}).get("issueNumber"):
         candidates = []
         for d in (hist.get("data") or {}).get("list") or hist.get("list") or []:
-            candidates.append(str(d.get("issueNumber")))
+            val = d.get("issueNumber")
+            if val is not None and str(val).isdigit():
+                candidates.append(str(val))
         if has_sb:
             for d in sb:
-                candidates.append(str(d.get("issue_number")))
-        latest_iss = max(candidates)
+                val = d.get("issue_number")
+                if val is not None and str(val).isdigit():
+                    candidates.append(str(val))
+        if not candidates:
+            raise RuntimeError("Upstream feed returned no valid issue numbers")
+        latest_iss = max(candidates, key=int)
         now_ms = int(datetime.datetime.now().timestamp() * 1000)
         start_ms = (now_ms // 60000) * 60000
         live = {
@@ -1025,7 +1410,11 @@ def run_analysis(save_pending=True):
         merged[nd["issue"]] = nd
 
     now_iso = datetime.datetime.now(TZ).isoformat()
+    draws_before = db.count_draws()
     db.save_draws(list(merged.values()), now_iso)
+    draws_after = db.count_draws()
+    if draws_after > draws_before or not os.path.exists(DRAWS_CSV_PATH):
+        db.export_draws_csv(DRAWS_CSV_PATH)
 
     all_draws_sorted = sorted(merged.values(), key=lambda d: d["issue"])
     draws = all_draws_sorted[-100:]
@@ -1124,8 +1513,8 @@ def run_analysis(save_pending=True):
         # ---- Run Model 2 (v2): Bayesian BMA + Kalman + Ljung-Box + G-test ----
         stats_pred = run_stats_model(all_draws_sorted, all_settled)
 
-        # ---- Run Model 3: Complete Patterns & Trends ----
-        patterns_pred = run_patterns_model(draws, all_settled)
+        # ---- Run Model 3 (v2): CTW (depth 6) + KT Patterns (last 200 draws) ----
+        patterns_pred = run_patterns_model(all_draws_sorted, all_settled)
 
         # Lock ONLY the FIRST prediction per period across all 3 models
         if save_pending and cur_issue and cur_issue not in pending_map and cur_issue not in already_settled:
@@ -1165,17 +1554,21 @@ def run_analysis(save_pending=True):
                         "detail": patterns_pred["detail"],
                         "bs_votes": patterns_pred["bs_votes"],
                         "col_votes": patterns_pred["col_votes"],
+                        "bs_probs": patterns_pred["bs_probs"],
+                        "col_probs": patterns_pred["col_probs"],
                     },
                 },
             }
             db.save_pending_if_absent(cur_issue, new_pending)
             pending_map[cur_issue] = new_pending
 
-        settled_snapshot = list(reversed(all_settled[-100:]))
+        settled_snapshot = _compact_settled_history(all_settled)
         stats = summarize_stats(all_settled)
         model_stats = summarize_model_stats(all_settled)
         pending_pred = pending_map.get(cur_issue)
-        db_draws_count = db.count_draws()
+        db_draws_count = draws_after
+        if not os.path.exists(LOG_PATH):
+            db.export_history_csv(LOG_PATH)
 
     strategies = []
     for s in STRATEGIES:
@@ -1214,10 +1607,9 @@ def run_analysis(save_pending=True):
             "bs_conf": (pm_locked.get("adaptive") or {}).get("bs_conf", round(bs_conf * 100, 1)),
             "col_conf": (pm_locked.get("adaptive") or {}).get("col_conf", round(col_conf * 100, 1)),
             "detail": (
-                f"v3 AdaHedge · regime={bs_meta['regime']}/{col_meta['regime']} · "
-                f"T={bs_meta['temp']:.2f}/{col_meta['temp']:.2f} · "
-                f"M={bs_meta['martingale']:.2f}/{col_meta['martingale']:.2f} · "
-                f"n={len(all_draws_sorted)}"
+                f"v4 Fast-AdaHedge · reg={bs_meta['regime']}/{col_meta['regime']} · "
+                f"η={bs_meta['eta']:.2f}/{col_meta['eta']:.2f} · rst={bs_meta['resets']}/{col_meta['resets']} · "
+                f"mLoc={bs_meta['local_m']:.2f}/{col_meta['local_m']:.2f} · n={len(all_draws_sorted)}"
             ),
             "meta": {"bs": bs_meta, "col": col_meta},
             "stats": model_stats["adaptive"],
