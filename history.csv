@@ -1299,3 +1299,6 @@ issue,model,pred_bs,actual_bs,bs_hit,pred_col,actual_col,col_hit,pred_nums,actua
 20261229100010197,adaptive,Big,Small,0,Red,Green,0,6-9-7,1,0
 20261229100010197,stats,Small,Small,1,Red,Green,0,0-2-4,1,0
 20261229100010197,patterns,Big,Small,0,Red,Green,0,9-8-6,1,0
+20261229100010682,adaptive,Big,Small,0,Green,Green,1,9-8-4,1,0
+20261229100010682,stats,Small,Small,1,Green,Green,1,1-3-5,1,1
+20261229100010682,patterns,Big,Small,0,Green,Green,1,4-7-6,1,0
